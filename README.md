@@ -7,6 +7,7 @@ I have constructed a home SOC environment which allows me to build my own SIEM, 
 - **Hypervisor:** VirtualBox using Host-Only networking
 - **SIEM Server:** `wazuh-server` (Ubuntu Server, `192.168.56.10`) running Wazuh Manager, Indexer, Filebeat, and Dashboard
 - **Monitored Endpoint:** `win10-victim` (Windows 10, `192.168.56.103`, Agent ID `001`) running the Wazuh Agent and Sysmon64
+- **Attacker Machine:** `attacker` (Ubuntu Server, `192.168.56.102`) running `nmap` and `hydra` (no Wazuh agent installed, mirroring real-world SOC visibility)
 
 All four core Wazuh services running on Ubuntu:
 
@@ -14,7 +15,7 @@ All four core Wazuh services running on Ubuntu:
 
 `win10-victim` enrolled and showing active in the dashboard:
 
-<img width="1362" height="493" alt="Screenshot from 2026-11-22 22-30-02" src="https://github.com/user-attachments/assets/77c83e85-44d6-462a-b04a-75c30be5d68e" />
+<img width="1362" height="493" alt="Screenshot from 2026-11-22 22-30-02" src="https://github.com/user-attachments/assets/77c83e85-462a-462a-b04a-75c30be5d68e" />
 
 ---
 
@@ -113,7 +114,112 @@ Here is the overall MITRE ATT&CK breakdown for `win10-victim` after the tests:
 
 ---
 
+## 4. Phase 2: Detection Engineering & Coverage Testing
+After validating baseline log collection, I shifted to a **Simulate → Analyze → Detect** workflow—testing common MITRE ATT&CK techniques across both Windows (`win10-victim`) and Linux (`wazuh-server`), writing custom rules only where real blind spots existed, and documenting telemetry gaps.
+
+### Network Troubleshooting on the `attacker` VM
+Before running network-originated attacks, `attacker` (`192.168.56.102`) failed with `Network is unreachable` and `Temporary failure in name resolution`. Inspecting `ip a` and `resolvectl status` showed that VirtualBox's second NAT adapter (`enp0s8`) was unconfigured in Netplan and `systemd-resolved` had no active upstream DNS scope. Adding `enp0s8` with `dhcp4: true` and explicit DNS servers (`8.8.8.8`, `1.1.1.1`) in `/etc/netplan/00-installer-config.yaml` restored internet and `apt` access.
+
+### 4.1 Closing the Scheduled Task Gap (`T1053.005` — Custom Rule `100101`)
+In Phase 1, creating a scheduled task with `schtasks.exe` went undetected. To close this gap without causing false positives on read-only `schtasks /query` commands, I added custom **Rule `100101` (Level 10)** to `/var/ossec/etc/rules/local_rules.xml` (stored in [`rules/local_rules.xml`](rules/local_rules.xml)), validated the syntax with `sudo /var/ossec/bin/wazuh-analysisd -t`, and restarted `wazuh-manager`:
+
+```xml
+<group name="local,sysmon,persistence,">
+  <rule id="100101" level="10">
+    <if_group>sysmon_event1</if_group>
+    <field name="win.eventdata.image" type="pcre2">(?i)schtasks\.exe$</field>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)\/create\b</field>
+    <description>CUSTOM ALERT: Scheduled task created via schtasks.exe on $(agent.name)</description>
+    <mitre>
+      <id>T1053.005</id>
+    </mitre>
+  </rule>
+</group>
+```
+
+<img alt="Custom Rule 100101 in local_rules.xml" src="screenshots/screenshot 11(rules).png" />
+
+Re-running the safe persistence simulation on `win10-victim`:
+
+```powershell
+schtasks /create /tn "LabPersistenceTest" /tr "calc.exe" /sc onlogon /f
+Start-Sleep -Seconds 5
+schtasks /delete /tn "\LabPersistenceTest" /f
+```
+
+<img alt="Scheduled task simulation in PowerShell" src="screenshots/screenshot 2.png" />
+
+Rule `100101` fired immediately in Threat Hunting and mapped cleanly to MITRE ATT&CK `T1053.005` (Scheduled Task):
+
+<img alt="Rule 100101 filtered event list" src="screenshots/screenshot 3.png" />
+
+<img alt="Rule 100101 expanded alert details" src="screenshots/screenshot 3.1.png" />
+
+### 4.2 Registry Run Key Persistence (`T1547.001` — Built-in Rule `92302`)
+Next, I tested Registry Run key persistence before writing any new rule to avoid duplicating existing coverage:
+
+```powershell
+reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "LabRunKeyTest" /t REG_SZ /d "C:\Windows\System32\calc.exe" /f
+Start-Sleep -Seconds 5
+reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "LabRunKeyTest" /f
+```
+
+<img alt="Registry Run key simulation in PowerShell" src="screenshots/screenshot 4.png" />
+
+Searching `*LabRunKeyTest*` confirmed Wazuh's built-in Sysmon Event ID 13 rule **Rule `92302` (Level 6)** already catches this technique (*Registry entry to be executed on next logon was modified using command line application reg.exe*), alongside a secondary heuristic hit from **Rule `92041` (Level 10)**:
+
+<img alt="Threat Hunting search for LabRunKeyTest" src="screenshots/screenshot 6(rule 92302).png" />
+
+<img alt="Rule 92302 expanded alert details" src="screenshots/screenshot 5(rule 92302)(1).png" />
+
+### 4.3 LOLBin Ingress Tool Transfer (`T1105` — Defender/AMSI Block & Telemetry Gap)
+To test Living-off-the-Land Binary (LOLBin) detection, I ran a remote download cradle via `certutil.exe`:
+
+```powershell
+certutil.exe -urlcache -split -f [http://192.168.56.10/test.txt](http://192.168.56.10/test.txt) C:\Windows\Temp\test.txt
+```
+
+Windows PowerShell's Antimalware Scan Interface (AMSI) and Windows Defender blocked the command before `certutil.exe` could spawn (`ScriptContainedMaliciousContent`):
+
+<img alt="Windows Defender AMSI blocking certutil.exe" src="screenshots/screenshot 7(certutil.exe).png" />
+
+Because the process never started, Sysmon Event ID 1 did not trigger—exposing a realistic telemetry gap where `Microsoft-Windows-Windows Defender/Operational` events (Event ID `1116`) are not yet forwarded to Wazuh.
+
+### 4.4 Network-Originated Attacks (`T1046` & `T1110.001`)
+From `attacker` (`192.168.56.102`), I ran a TCP SYN port scan followed by a controlled SSH brute-force against `wazuh-server` (`192.168.56.10`):
+
+```bash
+sudo nmap -sS -T4 -F 192.168.56.10
+printf "wrong1\nwrong2\nwrong3\nwrong4\nwrong5\nwrong6\nwrong7\nwrong8\nwrong9\nwrong10\n" > /tmp/pass.txt
+hydra -l kaif -P /tmp/pass.txt -t 4 ssh://192.168.56.10
+```
+
+<img alt="Nmap and Hydra execution from attacker VM" src="screenshots/screenshot 8(nmap&hydra attack).png" />
+
+Wazuh ingested `sshd` authentication logs directly from `wazuh-server` (`agent.id: 000`), triggering individual failure alerts (**Rule `5760`**, Level 5) and correlating the burst into **Rule `5763` (Level 10)** (`MITRE T1110` — Brute Force). Meanwhile, the `nmap -sS` scan produced no alert, confirming a host-only SIEM blind spot without firewall drop logs or a network IDS:
+
+<img alt="SSH failed login source details from 192.168.56.102" src="screenshots/screenshot 9.png" />
+
+<img alt="Rule 5763 SSH brute force alert details" src="screenshots/screenshot 10.png" />
+
+### 4.5 Detection Coverage Summary
+
+| Technique | MITRE ID | Target | Result | Rule / Mechanism | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Scheduled Task Creation (`schtasks`) | `T1053.005` | `win10-victim` | **Detected (Custom)** | Rule `100101` (Level 10) | Closed Phase 1 blind spot via Sysmon EID 1 |
+| Registry Run Key Modification (`reg.exe`) | `T1547.001` | `win10-victim` | **Detected (Built-in)** | Rule `92302` (Level 6) | Caught via Sysmon EID 13 (`92041` also fired) |
+| LOLBin File Download (`certutil.exe`) | `T1105` | `win10-victim` | **Blocked at Host** | Windows Defender / AMSI | Blocked pre-execution; Defender channel not forwarded |
+| SSH Password Brute Force (`hydra`) | `T1110.001` | `wazuh-server` | **Detected (Built-in)** | Rule `5763` (Level 10) | Correlated 8+ `sshd` failures from `192.168.56.102` |
+| TCP SYN Port Scan (`nmap -sS`) | `T1046` | `wazuh-server` | **Missed (Gap)** | None | Host-based telemetry only; requires NIDS or firewall logs |
+
+### 4.6 Known Limitations & Planned Next Steps
+- **Endpoint AV Telemetry:** Forward `Microsoft-Windows-Windows Defender/Operational` in `ossec.conf` so blocked malware/AMSI events appear in Wazuh alongside Sysmon logs.
+- **Network Layer Visibility:** Integrate Suricata NIDS or `ufw`/`iptables` drop logging to detect network reconnaissance such as `nmap` SYN scans.
+
+---
+
 ## What I Learned
 - **FIM + Sysmon together** cover both file changes and process/command-line behavior.
 - **Pipeline troubleshooting matters:** Knowing how to trace logs from the endpoint to `alerts.json` and through Filebeat saves hours when a dashboard goes blank.
 - **Alert triage is key:** Even a Level 15 alert can be normal Windows behavior (`__PSScriptPolicyTest`), so checking the raw fields (`targetFilename`, `commandLine`, `user`) is always necessary.
+- **Simulate before writing rules:** Checking built-in coverage first avoids duplicate rules and highlights real telemetry blind spots (like Defender Operational channels and network-layer scans).
