@@ -1,0 +1,24 @@
+<group name="local,sysmon,powershell,">
+  <rule id="100100" level="12">
+    <if_group>sysmon_event1</if_group>
+    <field name="win.eventdata.image" type="pcre2">(?i)powershell\.exe$</field>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)(-enc|-encodedcommand)\s+</field>
+    <description>CUSTOM ALERT: Obfuscated PowerShell EncodedCommand executed on $(agent.name)</description>
+    <mitre>
+      <id>T1059.001</id>
+      <id>T1027</id>
+    </mitre>
+  </rule>
+</group>
+
+<group name="local,sysmon,persistence,">
+  <rule id="100101" level="10">
+    <if_group>sysmon_event1</if_group>
+    <field name="win.eventdata.image" type="pcre2">(?i)schtasks\.exe$</field>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)\/create\b</field>
+    <description>CUSTOM ALERT: Scheduled task created via schtasks.exe on $(agent.name)</description>
+    <mitre>
+      <id>T1053.005</id>
+    </mitre>
+  </rule>
+</group>
